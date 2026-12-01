@@ -1,12 +1,53 @@
+import AppKit
 import SwiftUI
 import Translation
 
-/// The settings window. It also hosts the translation session, so it must stay open while running.
+/// The panel under the menu bar icon: start/stop, settings and what is being heard.
+///
+/// It only exists while it is open, so nothing that has to keep running may live here; the translation
+/// sessions are hosted by `SubtitleView` instead.
 struct ControlView: View {
     @EnvironmentObject private var model: AppModel
 
     var body: some View {
-        Form {
+        VStack(alignment: .leading, spacing: 12) {
+            Button(model.isRunning ? "자막 중지" : "자막 시작") { model.toggle() }
+                .keyboardShortcut(.defaultAction)
+                .disabled(model.isStarting)
+            Text(model.status)
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            if model.isRunning {
+                LabeledContent("오디오 입력", value: audioInputDescription)
+                if !model.recognitionError.isEmpty {
+                    LabeledContent("오류") {
+                        Text(model.recognitionError)
+                            .font(.callout)
+                            .foregroundStyle(.red)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .textSelection(.enabled)
+                    }
+                }
+                if !model.downloadError.isEmpty {
+                    LabeledContent("번역") {
+                        Text(model.downloadError)
+                            .font(.callout)
+                            .foregroundStyle(.red)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .textSelection(.enabled)
+                    }
+                }
+                LabeledContent("인식된 음성") {
+                    Text(model.heardText.isEmpty ? "(아직 없음)" : model.heardText)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                        .truncationMode(.head)
+                }
+            }
+
+            Divider()
             Picker("오디오 언어", selection: $model.audioLanguageID) {
                 ForEach(model.audioOptions) { Text($0.name).tag($0.id) }
             }
@@ -27,46 +68,11 @@ struct ControlView: View {
                 Text("\(Int(model.fontSize))").monospacedDigit().frame(width: 28, alignment: .trailing)
             }
 
-            Section {
-                Button(model.isRunning ? "자막 중지" : "자막 시작") { model.toggle() }
-                    .keyboardShortcut(.defaultAction)
-                    .disabled(model.isStarting)
-                Text(model.status)
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                if model.isRunning {
-                    LabeledContent("오디오 입력", value: audioInputDescription)
-                    if !model.recognitionError.isEmpty {
-                        LabeledContent("오류") {
-                            Text(model.recognitionError)
-                                .font(.callout)
-                                .foregroundStyle(.red)
-                                .fixedSize(horizontal: false, vertical: true)
-                                .textSelection(.enabled)
-                        }
-                    }
-                    LabeledContent("인식된 음성") {
-                        Text(model.heardText.isEmpty ? "(아직 없음)" : model.heardText)
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(2)
-                            .truncationMode(.head)
-                    }
-                }
-            }
+            Divider()
+            Button("종료") { NSApp.terminate(nil) }
         }
-        .formStyle(.grouped)
-        .frame(width: 400)
-        .fixedSize(horizontal: false, vertical: true)
-        // One translation session per spoken language, kept alive by this window.
-        .background {
-            ForEach(model.translationSources, id: \.self) { source in
-                Color.clear.translationTask(model.translationConfiguration(from: source)) { session in
-                    await model.runTranslation(with: session, from: source)
-                }
-            }
-        }
+        .padding(16)
+        .frame(width: 360)
     }
 }
 
@@ -80,6 +86,8 @@ extension ControlView {
 
 /// Content of the click-through overlay pinned to the bottom of the screen: up to two stacked boxes, each
 /// with the words as spoken and, under them, the translation. The newest box is at the bottom.
+///
+/// The overlay is on screen from launch to quit, which is why it also hosts the translation sessions.
 ///
 /// The boxes form a fixed-width, left-aligned column. The original line grows while someone speaks, and
 /// centred or content-hugging boxes would slide sideways with every word, moving text already read.
@@ -104,6 +112,15 @@ struct SubtitleView: View {
         // its second line is reserved up front instead (see `CaptionBox`).
         .animation(
             .easeInOut(duration: 0.25), value: model.captions.map { [$0.id, $0.translation == nil ? 0 : 1] })
+        // One translation session per spoken language, kept alive by the overlay. The overlay ignores the
+        // mouse, so these sessions must never ask for a download: `DownloadView` does that in its own window.
+        .background {
+            ForEach(model.translationSources, id: \.self) { source in
+                Color.clear.translationTask(model.translationConfiguration(from: source)) { session in
+                    await model.runTranslation(with: session, from: source)
+                }
+            }
+        }
     }
 }
 
@@ -145,5 +162,50 @@ private struct CaptionBox: View {
             .multilineTextAlignment(.leading)
             .fixedSize(horizontal: false, vertical: true)
             .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+/// Content of the window that appears when a spoken language's translation pack is not on this Mac yet.
+/// The system presents its download prompt on this window.
+struct DownloadView: View {
+    @EnvironmentObject private var model: AppModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Label("번역 언어 팩 다운로드가 필요합니다", systemImage: "arrow.down.circle")
+                .font(.headline)
+            Text("\(languageNames) 음성을 자막 언어로 번역하려면 번역 언어 팩을 내려받아야 합니다. 곧 나타나는 안내에서 다운로드를 허용해 주세요. 다운로드가 끝나면 이 창은 자동으로 닫힙니다.")
+                .fixedSize(horizontal: false, vertical: true)
+            Text("이 창을 닫으면 해당 언어는 번역 없이 원문만 표시합니다.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(20)
+        .frame(width: 400, alignment: .leading)
+        // One language at a time, so two system prompts never compete for the same window. `id` gives the
+        // next language a fresh view, and with it a fresh session, once the first one is settled.
+        .background {
+            if let source = model.pendingDownloads.first {
+                Color.clear
+                    .translationTask(model.translationConfiguration(from: source)) { session in
+                        var accepted = true
+                        do {
+                            // Asks for permission to download the pair and downloads it.
+                            try await session.prepareTranslation()
+                        } catch {
+                            accepted = false
+                        }
+                        await model.finishedDownload(of: source, accepted: accepted)
+                    }
+                    .id(source)
+            }
+        }
+    }
+
+    private var languageNames: String {
+        model.pendingDownloads
+            .map { Locale.current.localizedString(forIdentifier: $0) ?? $0 }
+            .joined(separator: ", ")
     }
 }

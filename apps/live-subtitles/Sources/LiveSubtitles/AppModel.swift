@@ -33,7 +33,12 @@ final class AppModel: ObservableObject {
 
     /// Whisper language code of the audio, or `automatic` to detect it utterance by utterance.
     @Published var audioLanguageID: String { didSet { save(audioLanguageID, "audioLanguage") } }
-    @Published var targetLanguageID: String { didSet { save(targetLanguageID, "targetLanguage") } }
+    @Published var targetLanguageID: String {
+        didSet {
+            save(targetLanguageID, "targetLanguage")
+            if targetLanguageID != oldValue { resetTranslation() }
+        }
+    }
     @Published var pace: SubtitlePace { didSet { save(pace.rawValue, "pace") } }
     @Published var fontSize: Double { didSet { save(fontSize, "fontSize") } }
 
@@ -44,13 +49,19 @@ final class AppModel: ObservableObject {
     @Published private(set) var status = "대기 중"
     /// The boxes on screen, oldest first; at most `maxCaptions`.
     @Published private(set) var captions: [Caption] = []
-    /// The latest recognized speech, shown in the settings window so a silent overlay can be diagnosed.
+    /// The latest recognized speech, shown in the menu bar panel so a silent overlay can be diagnosed.
     @Published private(set) var heardText = ""
     /// Loudest captured sample over the last half second; nil until audio buffers start arriving.
     @Published private(set) var audioLevel: Float?
     @Published private(set) var recognitionError = ""
-    /// Spoken languages (Whisper codes) that need a translation session; the settings window keeps one open for each.
+    /// Spoken languages (Whisper codes) that need a translation session; the overlay keeps one open for each.
+    /// Only languages whose pack is installed get here, because the overlay cannot show a download prompt.
     @Published private(set) var translationSources: [String] = []
+    /// Spoken languages whose translation pack has to be downloaded first; the download window asks for each.
+    @Published private(set) var pendingDownloads: [String] = []
+    /// Why a spoken language is shown without translation after its pack download failed. Kept apart from
+    /// `recognitionError`, which every recognized word clears: this has to stay readable until captions stop.
+    @Published private(set) var downloadError = ""
 
     let audioOptions: [LanguageOption]
     let targetOptions: [LanguageOption]
@@ -70,6 +81,12 @@ final class AppModel: ObservableObject {
     private var liveCaption: (utterance: Int, captionID: Int)?
     private var checking: Set<String> = []
     private var untranslatable: Set<String> = []
+    /// The part of `untranslatable` that is only missing its pack (download declined or failed). Unlike an
+    /// unsupported pair this can change, so these languages are asked about again when captions restart.
+    private var declined: Set<String> = []
+    /// Bumped when the subtitle language changes or captions stop, so that answers still on their way
+    /// about the previous language pair or the previous run are dropped.
+    private var translationEpoch = 0
 
     private static let audioLanguageIDs = [
         "en", "ko", "ja", "zh", "es", "fr", "de", "it", "pt", "ru",
@@ -120,6 +137,23 @@ final class AppModel: ObservableObject {
     /// Nil when that language is already the subtitle language (plain captions, no translation).
     func translationConfiguration(from source: String) -> TranslationSession.Configuration? {
         isTargetLanguage(source) ? nil : .init(source: language(for: source), target: targetLanguage)
+    }
+
+    /// Forgets everything known about translating into the previous subtitle language. A language that was
+    /// installed for the old target may need a download for the new one, so every spoken language is
+    /// evaluated again on its next utterance.
+    private func resetTranslation() {
+        translationEpoch += 1
+        // Sessions for the old pair must not receive anything more; their views go away with `translationSources`.
+        for stream in streams.values { stream.continuation.finish() }
+        streams = [:]
+        translationSources = []
+        pendingDownloads = []
+        untranslatable = []
+        declined = []
+        downloadError = ""
+        backlog = [:]
+        checking = []
     }
 
     // MARK: Start / stop
@@ -217,6 +251,15 @@ final class AppModel: ObservableObject {
         isRunning = false
         transcriber?.stop()
         transcriber = nil
+        // Nobody is waiting for a download any more: its window closes, and an answer that is still on its
+        // way must not report into the next run. A pack that was declined or failed may be installed by
+        // then (the message points to System Settings), so those languages are evaluated again.
+        translationEpoch += 1
+        checking = []
+        pendingDownloads = []
+        untranslatable.subtract(declined)
+        declined = []
+        downloadError = ""
         await capture.stop()
         clearTask?.cancel()
         backlog = [:]
@@ -267,26 +310,84 @@ final class AppModel: ObservableObject {
         }
 
         backlog[source] = Array(((backlog[source] ?? []) + [request]).suffix(Self.maxBacklog))
-        guard !translationSources.contains(source), !checking.contains(source) else { return }
+        guard !translationSources.contains(source), !pendingDownloads.contains(source), !checking.contains(source)
+        else { return }
         // A language heard once in the middle of another is usually a misdetection; wait for a second utterance.
         if !translationSources.isEmpty, backlog[source]?.count == 1 { return }
 
         checking.insert(source)
+        let epoch = translationEpoch
         Task {
             let availability = await LanguageAvailability().status(from: language(for: source), to: targetLanguage)
+            // The subtitle language changed meanwhile: this answer is about the old pair.
+            guard epoch == translationEpoch else { return }
             checking.remove(source)
             if availability == .unsupported {
-                // Better the original words than nothing.
-                untranslatable.insert(source)
-                for request in backlog.removeValue(forKey: source) ?? [] {
-                    guard let index = captions.firstIndex(where: { $0.id == request.captionID }) else { continue }
-                    captions[index].isTranslated = false
-                }
-            } else {
+                markUntranslatable(source)
+            } else if availability == .installed {
                 translationSources.append(source)
+            } else {
+                // Supported but not downloaded. The backlog is kept and translated once the pack is there.
+                pendingDownloads.append(source)
             }
         }
     }
+
+    /// Better the original words than nothing: captions of this language are shown without a translation line.
+    private func markUntranslatable(_ source: String) {
+        untranslatable.insert(source)
+        for request in backlog.removeValue(forKey: source) ?? [] {
+            guard let index = captions.firstIndex(where: { $0.id == request.captionID }) else { continue }
+            captions[index].isTranslated = false
+        }
+    }
+
+    // MARK: Language pack downloads
+
+    /// Called by the download window once the system's download prompt for `source` is over.
+    /// - Parameter accepted: false when the prompt ended with an error, such as the user cancelling it.
+    func finishedDownload(of source: String, accepted: Bool) async {
+        let epoch = translationEpoch
+        // The system may keep downloading in the background after the prompt is gone, so an accepted
+        // download gets a while to show up as installed before it is given up on.
+        let attempts = accepted ? 60 : 1
+        var installed = false
+        for attempt in 0..<attempts {
+            if attempt > 0 { try? await Task.sleep(for: .seconds(2)) }
+            let availability = await LanguageAvailability().status(from: language(for: source), to: targetLanguage)
+            // Declined by closing the window, captions stopped, or the subtitle language changed: nothing
+            // left to decide.
+            guard epoch == translationEpoch, pendingDownloads.contains(source) else { return }
+            if availability == .installed {
+                installed = true
+                break
+            }
+            // Without its window nobody is waiting any more; fall through so the language is not left pending.
+            if Task.isCancelled { break }
+        }
+
+        pendingDownloads.removeAll { $0 == source }
+        if installed {
+            // The overlay opens the session, which translates the backlog.
+            translationSources.append(source)
+        } else {
+            let name = Locale.current.localizedString(forIdentifier: source) ?? source
+            downloadError = "\(name) 번역 언어 팩을 내려받지 못해 원문만 표시합니다. "
+                + "시스템 설정 > 일반 > 언어 및 지역 > 번역 언어에서 받은 뒤 자막을 다시 시작해 주세요."
+            declined.insert(source)
+            markUntranslatable(source)
+        }
+    }
+
+    /// The user closed the download window: treat every pending language as declined.
+    func declineDownloads() {
+        let sources = pendingDownloads
+        pendingDownloads = []
+        declined.formUnion(sources)
+        for source in sources { markUntranslatable(source) }
+    }
+
+    // MARK: Captions on screen
 
     /// Fills in a caption's translation, in the box that already shows its original words.
     /// Boxes only move when something new is said: the new box enters at the bottom and pushes the others up.
@@ -316,11 +417,13 @@ final class AppModel: ObservableObject {
         }
     }
 
-    /// Translates everything spoken in one language, for as long as the session SwiftUI provided is valid.
-    func runTranslation(with session: TranslationSession, from source: String) async {
-        // Offers to download the language pair if it isn't installed yet.
-        try? await session.prepareTranslation()
+    // MARK: Translation
 
+    /// Translates everything spoken in one language, for as long as the session SwiftUI provided is valid.
+    ///
+    /// The session is hosted by the click-through overlay, where a download prompt could not be answered, so
+    /// nothing here may trigger one: only languages already installed are started (see `pendingDownloads`).
+    func runTranslation(with session: TranslationSession, from source: String) async {
         let (stream, continuation) = AsyncStream<TranslationRequest>.makeStream()
         nextStreamID += 1
         let id = nextStreamID
