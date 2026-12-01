@@ -80,6 +80,9 @@ extension ControlView {
 
 /// Content of the click-through overlay pinned to the bottom of the screen: up to two stacked boxes, each
 /// with the words as spoken and, under them, the translation. The newest box is at the bottom.
+///
+/// The boxes form a fixed-width, left-aligned column. The original line grows while someone speaks, and
+/// centred or content-hugging boxes would slide sideways with every word, moving text already read.
 struct SubtitleView: View {
     @EnvironmentObject private var model: AppModel
 
@@ -94,8 +97,13 @@ struct SubtitleView: View {
                         removal: .move(edge: .top).combined(with: .opacity)))
             }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .animation(.easeInOut(duration: 0.25), value: model.captions.map(\.id))
+        // About 26 characters of the big line, plus the box padding.
+        .frame(maxWidth: CGFloat(model.fontSize) * 26 + 40)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+        // Box moves and the arrival of a translation are animated. Growth of the original line is not:
+        // its second line is reserved up front instead (see `CaptionBox`).
+        .animation(
+            .easeInOut(duration: 0.25), value: model.captions.map { [$0.id, $0.translation == nil ? 0 : 1] })
     }
 }
 
@@ -104,17 +112,20 @@ private struct CaptionBox: View {
     let fontSize: Double
 
     var body: some View {
-        VStack(spacing: 4) {
+        VStack(alignment: .leading, spacing: 4) {
             if caption.isTranslated {
-                line(caption.original, limit: 2)
+                line(caption.original, lines: 2...3)
                     .font(.system(size: fontSize * 0.6, weight: .medium))
                     .foregroundStyle(.white.opacity(0.75))
-                // Reserved from the start, so the box doesn't grow when the translation arrives.
-                line(caption.translation ?? " ", limit: 2)
+                // One line is reserved from the start, so the box doesn't grow when a short translation
+                // arrives. It is set once, so shrinking long text a little cannot make it flicker.
+                line(caption.translation ?? " ", lines: 1...3)
+                    .minimumScaleFactor(0.7)
                     .font(.system(size: fontSize, weight: .semibold))
                     .foregroundStyle(.white)
             } else {
-                line(caption.original, limit: 2)
+                // At full size there is no translation to fall back on, so a long utterance gets more lines.
+                line(caption.original, lines: 2...4)
                     .font(.system(size: fontSize, weight: .semibold))
                     .foregroundStyle(.white)
             }
@@ -124,12 +135,15 @@ private struct CaptionBox: View {
         .background(.black.opacity(0.65), in: RoundedRectangle(cornerRadius: 12))
     }
 
-    /// Long text shrinks a little before it is cut off.
-    private func line(_ text: String, limit: Int) -> some View {
+    /// The lower bound of `lines` is reserved even while the text is shorter. The original grows while it
+    /// is spoken, and a box that got taller when it wrapped would make everything above it jump upward.
+    /// The original gets no scaling and no head truncation: either would re-flow words that were already
+    /// read. With the default tail truncation, text that overflows simply stops growing.
+    private func line(_ text: String, lines: ClosedRange<Int>) -> some View {
         Text(text)
-            .lineLimit(limit)
-            .minimumScaleFactor(0.7)
-            .multilineTextAlignment(.center)
+            .lineLimit(lines)
+            .multilineTextAlignment(.leading)
             .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
     }
 }

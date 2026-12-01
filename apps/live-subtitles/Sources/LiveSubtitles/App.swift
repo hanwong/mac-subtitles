@@ -31,7 +31,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 @MainActor
 final class OverlayController {
     private static let widthFraction = 0.8
-    private static let height: CGFloat = 480
+    /// Two boxes of up to three lines each need the room at large font sizes; the panel is transparent
+    /// and click-through, so unused height costs nothing.
+    private static let heightFraction = 0.6
     private static let bottomMargin: CGFloat = 24
 
     private let panel: NSPanel
@@ -63,7 +65,8 @@ final class OverlayController {
         let area = screen.visibleFrame
         let width = area.width * Self.widthFraction
         panel.setFrame(
-            NSRect(x: area.midX - width / 2, y: area.minY + Self.bottomMargin, width: width, height: Self.height),
+            NSRect(x: area.midX - width / 2, y: area.minY + Self.bottomMargin, width: width,
+                height: area.height * Self.heightFraction),
             display: true
         )
     }

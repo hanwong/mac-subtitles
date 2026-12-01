@@ -6,7 +6,8 @@ import WhisperKit
 /// One piece of speech on screen: the words as spoken, and their translation once it arrives.
 struct Caption: Identifiable, Equatable {
     let id: Int
-    let original: String
+    /// Grows while the utterance is being spoken; text is only ever appended.
+    var original: String
     /// Nil while the translation is still on its way.
     var translation: String?
     /// False when the speech is already in the subtitle language, or can't be translated.
@@ -65,6 +66,8 @@ final class AppModel: ObservableObject {
     /// Speech waiting for its language's translation session to come up.
     private var backlog: [String: [TranslationRequest]] = [:]
     private var nextCaptionID = 0
+    /// The utterance still being spoken and the box that shows it.
+    private var liveCaption: (utterance: Int, captionID: Int)?
     private var checking: Set<String> = []
     private var untranslatable: Set<String> = []
 
@@ -76,8 +79,6 @@ final class AppModel: ObservableObject {
         "ko", "en", "ja", "zh-Hans", "zh-Hant", "es", "fr", "de", "it", "pt", "ru",
         "ar", "hi", "id", "th", "vi", "tr", "pl", "nl", "uk",
     ]
-    /// How long a subtitle stays on screen after the audio goes quiet.
-    private static let subtitleLifetime: Duration = .seconds(6)
     private static let maxBacklog = 3
     static let maxCaptions = 2
 
@@ -145,8 +146,8 @@ final class AppModel: ObservableObject {
 
         let transcriber = WhisperTranscriber(
             whisper: whisper, language: audioLanguageID == Self.automatic ? nil : audioLanguageID, pace: pace)
-        transcriber.onUtterance = { [weak self] utterance in
-            MainActor.assumeIsolated { self?.received(utterance) }
+        transcriber.onUpdate = { [weak self] update in
+            MainActor.assumeIsolated { self?.received(update) }
         }
         transcriber.onError = { [weak self] message in
             MainActor.assumeIsolated { self?.recognitionError = message }
@@ -219,6 +220,7 @@ final class AppModel: ObservableObject {
         await capture.stop()
         clearTask?.cancel()
         backlog = [:]
+        liveCaption = nil
         heardText = ""
         audioLevel = nil
         recognitionError = ""
@@ -228,20 +230,36 @@ final class AppModel: ObservableObject {
 
     // MARK: Subtitles
 
-    private func received(_ utterance: WhisperTranscriber.Utterance) {
-        guard isRunning else { return }
-        let text = utterance.text, source = utterance.language
-        heardText = text
+    private func received(_ update: WhisperTranscriber.Update) {
+        guard isRunning, !update.text.isEmpty else { return }
+        let source = update.language
+        heardText = update.text
         recognitionError = ""
 
-        // The original words go on screen right away; the translation is filled in underneath when it arrives.
+        // The original words go on screen as they are recognized; the translation is filled in underneath
+        // once the utterance is complete.
         let translates = !isTargetLanguage(source) && !untranslatable.contains(source)
-        nextCaptionID += 1
-        let request = TranslationRequest(captionID: nextCaptionID, text: text)
-        captions = Array((captions + [Caption(id: request.captionID, original: text, isTranslated: translates)])
-            .suffix(Self.maxCaptions))
+        let captionID: Int
+        if let live = liveCaption, live.utterance == update.id,
+           let index = captions.firstIndex(where: { $0.id == live.captionID }) {
+            // More words of the utterance already on screen: its box grows, nothing moves.
+            if captions[index].original != update.text { captions[index].original = update.text }
+            captionID = live.captionID
+        } else {
+            nextCaptionID += 1
+            captionID = nextCaptionID
+            captions = Array((captions + [Caption(id: captionID, original: update.text, isTranslated: translates)])
+                .suffix(Self.maxCaptions))
+        }
+        if update.finalText == nil {
+            liveCaption = (utterance: update.id, captionID: captionID)
+        } else {
+            liveCaption = nil
+        }
         scheduleClear()
-        guard translates else { return }
+        // Only complete utterances are translated: fragments translated out of context read badly.
+        guard let text = update.finalText, translates else { return }
+        let request = TranslationRequest(captionID: captionID, text: text)
 
         if let stream = streams[source] {
             stream.continuation.yield(request)
@@ -278,12 +296,23 @@ final class AppModel: ObservableObject {
         scheduleClear()
     }
 
+    /// Clears the screen once the audio has been quiet for a while. Longer captions stay longer, so there
+    /// is time to read them; called on every update, so a box does not expire while words keep coming.
     private func scheduleClear() {
         clearTask?.cancel()
+        // The timer clears every box, so it is the longest visible text that needs the reading time:
+        // the translation that just arrived may belong to the upper box.
+        let letters = captions
+            .map { ($0.translation ?? $0.original).filter { $0.isLetter || $0.isNumber }.count }
+            .max() ?? 0
+        let lifetime = min(max(4, 2.5 + Double(letters) * 0.07), 10)
         clearTask = Task { [weak self] in
-            try? await Task.sleep(for: Self.subtitleLifetime)
-            guard !Task.isCancelled else { return }
-            self?.captions = []
+            try? await Task.sleep(for: .seconds(lifetime))
+            guard !Task.isCancelled, let self else { return }
+            // The box of an utterance still being spoken stays: its next update would otherwise bring the
+            // words already read back as a new box. The update that finishes it arms this timer again.
+            let live = self.liveCaption?.captionID
+            self.captions.removeAll { $0.id != live }
         }
     }
 
@@ -300,6 +329,8 @@ final class AppModel: ObservableObject {
         for request in backlog.removeValue(forKey: source) ?? [] { continuation.yield(request) }
 
         for await request in stream {
+            // A box that already left must not hold up the one that is visible.
+            guard captions.contains(where: { $0.id == request.captionID }) else { continue }
             do {
                 let response = try await session.translate(request.text)
                 guard isRunning else { continue }
