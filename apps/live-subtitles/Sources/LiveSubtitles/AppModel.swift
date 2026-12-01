@@ -45,6 +45,8 @@ final class AppModel: ObservableObject {
     // MARK: State
 
     @Published private(set) var isRunning = false
+    /// A note on the overlay, right after launch, pointing at the menu bar icon.
+    @Published private(set) var showsLaunchHint = false
     @Published private(set) var isStarting = false
     @Published private(set) var status = "대기 중"
     /// The boxes on screen, oldest first; at most `maxCaptions`.
@@ -115,6 +117,14 @@ final class AppModel: ObservableObject {
         fontSize = defaults.object(forKey: "fontSize") as? Double ?? 32
     }
 
+    func showLaunchHint() {
+        showsLaunchHint = true
+        Task { [weak self] in
+            try? await Task.sleep(for: .seconds(8))
+            self?.showsLaunchHint = false
+        }
+    }
+
     private func save(_ value: Any, _ key: String) {
         UserDefaults.standard.set(value, forKey: key)
     }
@@ -167,6 +177,7 @@ final class AppModel: ObservableObject {
     }
 
     private func start() async {
+        showsLaunchHint = false
         isStarting = true
         defer { isStarting = false }
 

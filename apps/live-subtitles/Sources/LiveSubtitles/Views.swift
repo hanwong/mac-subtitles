@@ -97,6 +97,16 @@ struct SubtitleView: View {
     var body: some View {
         VStack(spacing: 8) {
             Spacer(minLength: 0)
+            // The app has no window, so say where it went; otherwise launching it looks like nothing happened.
+            if model.showsLaunchHint, model.captions.isEmpty {
+                Label("Live Subtitles 실행 중 — 화면 맨 위 메뉴 막대의 자막 아이콘을 눌러 시작하세요", systemImage: "captions.bubble")
+                    .font(.system(size: 18, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 20)
+                    .padding(.vertical, 12)
+                    .background(.black.opacity(0.75), in: Capsule())
+                    .transition(.opacity)
+            }
             ForEach(model.captions) { caption in
                 CaptionBox(caption: caption, fontSize: model.fontSize)
                     // A new box comes up from below; the one it pushes out leaves through the top.
@@ -112,6 +122,7 @@ struct SubtitleView: View {
         // its second line is reserved up front instead (see `CaptionBox`).
         .animation(
             .easeInOut(duration: 0.25), value: model.captions.map { [$0.id, $0.translation == nil ? 0 : 1] })
+        .animation(.easeInOut(duration: 0.4), value: model.showsLaunchHint)
         // One translation session per spoken language, kept alive by the overlay. The overlay ignores the
         // mouse, so these sessions must never ask for a download: `DownloadView` does that in its own window.
         .background {

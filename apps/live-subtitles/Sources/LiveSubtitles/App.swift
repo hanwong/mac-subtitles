@@ -22,10 +22,30 @@ struct LiveSubtitlesApp: App {
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var overlay: OverlayController?
     private var downloads: DownloadWindowController?
+    private var controlWindow: NSWindow?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         overlay = OverlayController(model: .shared)
         downloads = DownloadWindowController(model: .shared)
+        AppModel.shared.showLaunchHint()
+    }
+
+    /// Opening the app again while it is running shows the controls in a window. The menu bar icon can be
+    /// out of sight (behind the notch, or pushed out by other icons), and this is the way back in.
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if controlWindow == nil {
+            let content = NSHostingView(rootView: ControlView().environmentObject(AppModel.shared))
+            let window = NSWindow(contentRect: .zero, styleMask: [.titled, .closable], backing: .buffered, defer: false)
+            window.title = "Live Subtitles"
+            window.isReleasedWhenClosed = false
+            window.contentView = content
+            window.setContentSize(content.fittingSize)
+            window.center()
+            controlWindow = window
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        controlWindow?.makeKeyAndOrderFront(nil)
+        return false
     }
 }
 
